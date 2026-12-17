@@ -1513,6 +1513,13 @@ namespace screen_file_transmit
 
                 if (candidates.Count == 0) return new List<Rect>();
 
+                // 剔除覆盖大半张图的巨型轮廓（如边框线连成的整图外框）：
+                // 它与所有单元格空间重叠，会在 MergeNearbyRects 中把整个网格吞成一个矩形。
+                // 若候选中只剩巨型轮廓（单码特写图），则保留它兑底。
+                long imgArea = (long)image.Width * image.Height;
+                var normalSized = candidates.Where(r => (long)r.Width * r.Height <= imgArea / 2).ToList();
+                if (normalSized.Count > 0) candidates = normalSized;
+
                 // 合并近邻矩形（gap 必须远小于 DataMatrix 之间的间隔，否则会把相邻单元格粘住）
                 candidates = MergeNearbyRects(candidates, (int)module);
 

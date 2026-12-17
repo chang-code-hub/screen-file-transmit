@@ -75,6 +75,11 @@ namespace qr_codec_test
                 ProbeQrDiag.Run(args[1]);
                 return;
             }
+            if (args.Length > 1 && args[0] == "--qrdcells")
+            {
+                ProbeCellGrid.Run(args[1]);
+                return;
+            }
             if (args.Length > 1 && args[0] == "--qrm")
             {
                 ProbeQrMetrics.Run(args[1]);
