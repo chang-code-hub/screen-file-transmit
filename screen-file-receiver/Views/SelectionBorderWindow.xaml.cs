@@ -54,7 +54,19 @@ namespace screen_file_transmit
         private const double EdgeDetectThickness = 6;
 
         /// <summary>选区边框线宽（物理像素）。截图后按此宽度裁掉红框。</summary>
-        public const int BorderThicknessPx = 2;
+        public const int BorderThicknessPx = 4;
+
+        /// <summary>
+        /// 状态绿点（BlinkDot）贴在选区右上角内侧，有一部分会留在裁边后的截图右上角，
+        /// 右、上两边裁边时先按此值多裁几像素，其余部分由右上角白色正方形遮住。
+        /// </summary>
+        public const int DotOverflowPx = 5;
+
+        /// <summary>BlinkDot 在 XAML 中的直径（DIP），与 SelectionBorderWindow.xaml 保持一致。</summary>
+        public const double DotSizeDip = 10;
+
+        /// <summary>BlinkDot 距选区上、右边缘的 Margin（DIP），与 SelectionBorderWindow.xaml 保持一致。</summary>
+        public const double DotMarginDip = 4;
 
         /// <summary>深绿：上一次识别生成成功。</summary>
         private static readonly Brush GeneratedBrush = new SolidColorBrush(Colors.DarkGreen);
@@ -62,12 +74,21 @@ namespace screen_file_transmit
         /// <summary>黄色：自动翻页开启中。</summary>
         private static readonly Brush AutoFlipBrush = new SolidColorBrush(Colors.Yellow);
 
+        private bool _dotVisibleBeforeCapture;
+
+        /// <summary>当前右上角状态点是否处于显示状态。</summary>
+        public bool IsDotVisible => BlinkDot.Visibility == Visibility.Visible;
+
+        /// <summary>当前是否有需要截图前临时隐藏的叠层（手柄或状态点）。</summary>
+        public bool HasCaptureOverlays => _editMode || IsDotVisible;
+
         /// <summary>
         /// 深绿常亮：上一次识别生成成功。
         /// 圆点是「状态」不是「闪烁」—— 不设定时器，改一次颜色即定住。
         /// </summary>
         public void ShowGeneratedSteady()
         {
+            _dotVisibleBeforeCapture = false;
             BlinkDot.Fill = GeneratedBrush;
             BlinkDot.Opacity = 1;
             BlinkDot.Visibility = Visibility.Visible;
@@ -78,6 +99,7 @@ namespace screen_file_transmit
         /// </summary>
         public void ShowAutoFlipSteady()
         {
+            _dotVisibleBeforeCapture = false;
             BlinkDot.Fill = AutoFlipBrush;
             BlinkDot.Opacity = 1;
             BlinkDot.Visibility = Visibility.Visible;
@@ -86,6 +108,7 @@ namespace screen_file_transmit
         /// <summary>隐藏圆点（自动翻页结束、无生成结果时清理）。</summary>
         public void HideDot()
         {
+            _dotVisibleBeforeCapture = false;
             BlinkDot.Opacity = 1;
             BlinkDot.Visibility = Visibility.Collapsed;
         }
@@ -167,9 +190,37 @@ namespace screen_file_transmit
             };
         }
 
+        /// <summary>
+        /// 临时隐藏上下左右和四个角的手柄以及右上角状态点（截图前调用，避免入画）。
+        /// </summary>
+        public void HideCaptureOverlays()
+        {
+            SetHandlesVisibility(Visibility.Collapsed);
+            _dotVisibleBeforeCapture = BlinkDot.Visibility == Visibility.Visible;
+            if (_dotVisibleBeforeCapture)
+                BlinkDot.Visibility = Visibility.Collapsed;
+        }
+
+        /// <summary>
+        /// 恢复截图前临时隐藏的手柄和右上角状态点（手柄仅在编辑模式下恢复显示）。
+        /// </summary>
+        public void RestoreCaptureOverlays()
+        {
+            UpdateHandlesVisibility();
+            if (_dotVisibleBeforeCapture)
+            {
+                BlinkDot.Visibility = Visibility.Visible;
+                _dotVisibleBeforeCapture = false;
+            }
+        }
+
         private void UpdateHandlesVisibility()
         {
-            var vis = _editMode ? Visibility.Visible : Visibility.Collapsed;
+            SetHandlesVisibility(_editMode ? Visibility.Visible : Visibility.Collapsed);
+        }
+
+        private void SetHandlesVisibility(Visibility vis)
+        {
             _handleTL.Visibility = vis;
             _handleT.Visibility = vis;
             _handleTR.Visibility = vis;

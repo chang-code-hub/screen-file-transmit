@@ -19,6 +19,11 @@ namespace screen_file_transmit
 
         private IntPtr _selectedHwnd;
         private Rect _selectedRegion;
+        // 最近一次截图。只当引用用，不负责释放：
+        // 它和 AutoFlipTick / StartAutoFlip 里局部的 bmp 是同一个对象，
+        // 那边每轮都会 bmp.Dispose()，这里再 Dispose 一次就是二次释放
+        // （ToBitmapSource 会在 get_Width 上抛「参数无效」）。
+        // 真正的释放点只在下面这些「本轮拿到、用完就丢」的局部变量上。
         private Bitmap _lastCapture;
         private SelectionBorderWindow _selectionBorderWindow;
         private DispatcherTimer _followTimer;
@@ -36,6 +41,8 @@ namespace screen_file_transmit
         // 自动翻页相关
         private DispatcherTimer _autoFlipTimer;
         private bool _isAutoFlipping;
+        private bool _isAutoFlipTickRunning;
+        private bool _isCapturing;
         private int _lastProcessedPage = -1;
         private string _lastDecodeError;   // 最近一次解码异常，用于超时提示诊断
         private DateTime _lastRefireTime;  // 上次「补发翻页」的时间，用于限频
@@ -674,134 +681,135 @@ namespace screen_file_transmit
 
         private async void ExecuteCapture()
         {
-            // 选区模式不 Hide 边框：红框已由 StripBorder 裁掉，Hide/Show 只会让画面抖动。
-            // 窗口模式仍需隐藏，因为边框压在目标窗口上。
-            bool hideBorderForCapture = !(_selectedRegion.Width > 0 && _selectedRegion.Height > 0);
-            if (hideBorderForCapture)
-                HideSelectionBorder();
-            string outputDir = _mainVm?.OutputFilePath;
-
-            if (string.IsNullOrWhiteSpace(outputDir))
+            if (_isCapturing) return;
+            _isCapturing = true;
+            try
             {
-                MessageBox.Show(Properties.Resources.ResourceManager.GetString("Error_SetSavePathFirst"),
-                    Properties.Resources.ResourceManager.GetString("ScreenshotTool_Title"), MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
-                return;
-            }
-
-            if (!Directory.Exists(outputDir))
-            {
-                Directory.CreateDirectory(outputDir);
-            }
-
-            Bitmap bmp = null;
-            if (_selectedHwnd != IntPtr.Zero)
-            {
-                if (HasWindowOffset())
+                // 选区模式不 Hide 边框：红框已由 StripBorder 裁掉，Hide/Show 只会让画面抖动。
+                // 窗口模式仍需隐藏，因为边框压在目标窗口上。
+                bool hideBorderForCapture = !(_selectedRegion.Width > 0 && _selectedRegion.Height > 0);
+                if (hideBorderForCapture)
                 {
-                    // 存在自定义偏移，按区域从屏幕截图
-                    NativeMethods.GetWindowRect(_selectedHwnd, out var rc);
-                    if (NativeMethods.TryGetExtendedFrameBounds(_selectedHwnd, out var dwmRc))
-                        rc = dwmRc;
+                    bool wasBorderVisible = _selectionBorderWindow != null && _selectionBorderWindow.IsVisible;
+                    HideSelectionBorder();
+                    if (wasBorderVisible && HasWindowOffset())
+                        ScreenCaptureHelper.FlushOverlayComposition(this);
+                }
+                string outputDir = _mainVm?.OutputFilePath;
 
-                    // 边框内部区域（不含 2px 红色边框）
-                    int x = rc.Left + (int)Math.Round(_offsetLeftPhys);
-                    int y = rc.Top + (int)Math.Round(_offsetTopPhys);
-                    int w = (rc.Right - rc.Left) + (int)Math.Round(_offsetRightPhys - _offsetLeftPhys);
-                    int h = (rc.Bottom - rc.Top) + (int)Math.Round(_offsetBottomPhys - _offsetTopPhys);
+                if (string.IsNullOrWhiteSpace(outputDir))
+                {
+                    MessageBox.Show(Properties.Resources.ResourceManager.GetString("Error_SetSavePathFirst"),
+                        Properties.Resources.ResourceManager.GetString("ScreenshotTool_Title"), MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                    return;
+                }
 
-                    var region = new Rectangle(x, y, Math.Max(1, w), Math.Max(1, h));
-                    bmp = ScreenCaptureHelper.CaptureRegion(region);
+                if (!Directory.Exists(outputDir))
+                {
+                    Directory.CreateDirectory(outputDir);
+                }
+
+                Bitmap bmp = null;
+                if (_selectedHwnd != IntPtr.Zero)
+                {
+                    if (HasWindowOffset())
+                    {
+                        // 存在自定义偏移，按区域从屏幕截图
+                        NativeMethods.GetWindowRect(_selectedHwnd, out var rc);
+                        if (NativeMethods.TryGetExtendedFrameBounds(_selectedHwnd, out var dwmRc))
+                            rc = dwmRc;
+
+                        // 边框内部区域（不含 2px 红色边框）
+                        int x = rc.Left + (int)Math.Round(_offsetLeftPhys);
+                        int y = rc.Top + (int)Math.Round(_offsetTopPhys);
+                        int w = (rc.Right - rc.Left) + (int)Math.Round(_offsetRightPhys - _offsetLeftPhys);
+                        int h = (rc.Bottom - rc.Top) + (int)Math.Round(_offsetBottomPhys - _offsetTopPhys);
+
+                        var region = new Rectangle(x, y, Math.Max(1, w), Math.Max(1, h));
+                        bmp = ScreenCaptureHelper.CaptureRegion(region);
+                    }
+                    else
+                    {
+                        bmp = ScreenCaptureHelper.CaptureWindow(_selectedHwnd);
+                    }
+                }
+                else if (_selectedRegion.Width > 0 && _selectedRegion.Height > 0)
+                {
+                    bmp = CaptureSelectedRegion();
                 }
                 else
                 {
-                    bmp = ScreenCaptureHelper.CaptureWindow(_selectedHwnd);
+                    MessageBox.Show(Properties.Resources.ResourceManager.GetString("Error_SelectWindowOrRegion"),
+                        Properties.Resources.ResourceManager.GetString("ScreenshotTool_Title"), MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                    return;
                 }
-            }
-            else if (_selectedRegion.Width > 0 && _selectedRegion.Height > 0)
-            {
-                var physTL = ScreenCaptureHelper.LogicalToPhysical(this,
-                    new System.Windows.Point(_selectedRegion.X, _selectedRegion.Y));
-                var physBR = ScreenCaptureHelper.LogicalToPhysical(this,
-                    new System.Windows.Point(_selectedRegion.Right, _selectedRegion.Bottom));
-                var rc = new Rectangle(
-                    (int)physTL.X,
-                    (int)physTL.Y,
-                    (int)(physBR.X - physTL.X),
-                    (int)(physBR.Y - physTL.Y));
-                bmp = ScreenCaptureHelper.CaptureRegion(rc);
 
-                // 与 CaptureSelection 保持一致：裁掉叠加在选区上的红框残留。
-                // 红框虽然已 Hide，但 Hide 不保证立刻刷新屏幕合成，
-                // 这道裁切兜住偶发的红框入画。
-                bmp = ScreenCaptureHelper.StripBorder(bmp, SelectionBorderWindow.BorderThicknessPx);
-            }
-            else
-            {
-                MessageBox.Show(Properties.Resources.ResourceManager.GetString("Error_SelectWindowOrRegion"),
-                    Properties.Resources.ResourceManager.GetString("ScreenshotTool_Title"), MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-                return;
-            }
-
-            if (bmp == null)
-            {
-                MessageBox.Show(Properties.Resources.ResourceManager.GetString("Error_ScreenshotFailed"),
-                    Properties.Resources.ResourceManager.GetString("ScreenshotTool_Title"), MessageBoxButton.OK,
-                    MessageBoxImage.Error);
-                return;
-            }
-
-            _lastCapture?.Dispose();
-            _lastCapture = bmp;
-            UpdateActionButtonState();
-            if (hideBorderForCapture)
-                ShowSelectionBorder();
-
-            string fileName = null;
-            try
-            {
-                using (var metaBmp = new Bitmap(bmp))
+                if (bmp == null)
                 {
-                    var meta = ImageDecoder.ReadMetadata(metaBmp);
-                    // 与自动翻页 SaveCapture 保持一致：{meta.FileName}_{meta.FileId}_{meta.CurrentPage:00000}.png
-                    if (!string.IsNullOrWhiteSpace(meta.FileName))
-                        fileName = Path.GetFileNameWithoutExtension(meta.FileName) +
-                                   $"_{meta.FileId}_{meta.CurrentPage:00000}.png";
+                    MessageBox.Show(Properties.Resources.ResourceManager.GetString("Error_ScreenshotFailed"),
+                        Properties.Resources.ResourceManager.GetString("ScreenshotTool_Title"), MessageBoxButton.OK,
+                        MessageBoxImage.Error);
+                    return;
+                }
+
+                // 只换引用，不释放：旧的 _lastCapture 可能仍被 AutoFlipTick 持有，
+                // 那边会自己 Dispose（见 AutoFlipTick 各分支的 bmp.Dispose()）。
+                _lastCapture = bmp;
+                UpdateActionButtonState();
+                if (hideBorderForCapture)
+                    ShowSelectionBorder();
+
+                string fileName = null;
+                try
+                {
+                    using (var metaBmp = new Bitmap(bmp))
+                    {
+                        var meta = ImageDecoder.ReadMetadata(metaBmp);
+                        // 与自动翻页 SaveCapture 保持一致：{meta.FileName}_{meta.FileId}_{meta.CurrentPage:00000}.png
+                        if (!string.IsNullOrWhiteSpace(meta.FileName))
+                            fileName = Path.GetFileNameWithoutExtension(meta.FileName) +
+                                       $"_{meta.FileId}_{meta.CurrentPage:00000}.png";
+                    }
+                }
+                catch
+                {
+                }
+
+                if (string.IsNullOrWhiteSpace(fileName))
+                {
+                    fileName =
+                        $"{Properties.Resources.ResourceManager.GetString("Screenshot_FileNamePrefix")}{DateTime.Now:yyyyMMdd_HHmmss}.png";
+                }
+
+                fileName = ScreenCaptureHelper.SanitizeFileName(fileName);
+                string fullPath = Path.Combine(outputDir, fileName);
+                fullPath = ScreenCaptureHelper.GetUniqueFilePath(fullPath);
+
+                try
+                {
+                    var bitmapSource = ScreenCaptureHelper.ToBitmapSource(bmp);
+                    ScreenCaptureHelper.SavePng(bitmapSource, fullPath);
+                    ShowGeneratedIndicator();
+                    ToastNotification.Show(
+                        string.Format(Properties.Resources.ResourceManager.GetString("Toast_SavedTo"), fullPath),
+                        Properties.Resources.ResourceManager.GetString("Toast_ScreenshotSuccess"),
+                        MessageBoxImage.Information);
+                    if (_mainVm != null)
+                        await _mainVm.AddFilesAsync(new[] { fullPath });
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(
+                        string.Format(Properties.Resources.ResourceManager.GetString("Error_SaveFailed"), ex.Message),
+                        Properties.Resources.ResourceManager.GetString("ScreenshotTool_Title"), MessageBoxButton.OK,
+                        MessageBoxImage.Error);
                 }
             }
-            catch
+            finally
             {
-            }
-
-            if (string.IsNullOrWhiteSpace(fileName))
-            {
-                fileName =
-                    $"{Properties.Resources.ResourceManager.GetString("Screenshot_FileNamePrefix")}{DateTime.Now:yyyyMMdd_HHmmss}.png";
-            }
-
-            fileName = ScreenCaptureHelper.SanitizeFileName(fileName);
-            string fullPath = Path.Combine(outputDir, fileName);
-            fullPath = ScreenCaptureHelper.GetUniqueFilePath(fullPath);
-
-            try
-            {
-                var bitmapSource = ScreenCaptureHelper.ToBitmapSource(bmp);
-                ScreenCaptureHelper.SavePng(bitmapSource, fullPath);
-                ShowGeneratedIndicator();
-                ToastNotification.Show(
-                    string.Format(Properties.Resources.ResourceManager.GetString("Toast_SavedTo"), fullPath),
-                    Properties.Resources.ResourceManager.GetString("Toast_ScreenshotSuccess"),
-                    MessageBoxImage.Information);
-                if (_mainVm != null)
-                    await _mainVm.AddFilesAsync(new[] { fullPath });
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(
-                    string.Format(Properties.Resources.ResourceManager.GetString("Error_SaveFailed"), ex.Message),
-                    Properties.Resources.ResourceManager.GetString("ScreenshotTool_Title"), MessageBoxButton.OK,
-                    MessageBoxImage.Error);
+                _isCapturing = false;
             }
         }
 
@@ -865,7 +873,12 @@ namespace screen_file_transmit
             // Hide/Show 只会让画面抖动。窗口模式确实需要隐藏（边框压在窗口上）。
             bool needHide = hideBorder && !(_selectedRegion.Width > 0 && _selectedRegion.Height > 0);
             if (needHide)
+            {
+                bool wasBorderVisible = _selectionBorderWindow != null && _selectionBorderWindow.IsVisible;
                 HideSelectionBorder();
+                if (wasBorderVisible && HasWindowOffset())
+                    ScreenCaptureHelper.FlushOverlayComposition(this);
+            }
             try
             {
                 Bitmap bmp = null;
@@ -892,19 +905,7 @@ namespace screen_file_transmit
                 }
                 else if (_selectedRegion.Width > 0 && _selectedRegion.Height > 0)
                 {
-                    var physTL = ScreenCaptureHelper.LogicalToPhysical(this,
-                        new System.Windows.Point(_selectedRegion.X, _selectedRegion.Y));
-                    var physBR = ScreenCaptureHelper.LogicalToPhysical(this,
-                        new System.Windows.Point(_selectedRegion.Right, _selectedRegion.Bottom));
-                    var rc = new Rectangle(
-                        (int)physTL.X,
-                        (int)physTL.Y,
-                        (int)(physBR.X - physTL.X),
-                        (int)(physBR.Y - physTL.Y));
-                    bmp = ScreenCaptureHelper.CaptureRegion(rc);
-
-                    // 选区截图会带上叠加在选区上的红框，按线宽把四周裁掉
-                    bmp = ScreenCaptureHelper.StripBorder(bmp, SelectionBorderWindow.BorderThicknessPx);
+                    bmp = CaptureSelectedRegion();
                 }
 
                 return bmp;
@@ -914,6 +915,63 @@ namespace screen_file_transmit
                 if (needHide)
                     ShowSelectionBorder();
             }
+        }
+
+        /// <summary>
+        /// 截取当前逻辑选区：截图前隐藏手柄与右上角状态点并等待 DWM 合成，截图后裁掉选区红框。
+        /// </summary>
+        private Bitmap CaptureSelectedRegion()
+        {
+            var physTL = ScreenCaptureHelper.LogicalToPhysical(this,
+                new System.Windows.Point(_selectedRegion.X, _selectedRegion.Y));
+            var physBR = ScreenCaptureHelper.LogicalToPhysical(this,
+                new System.Windows.Point(_selectedRegion.Right, _selectedRegion.Bottom));
+            int left = (int)Math.Round(physTL.X);
+            int top = (int)Math.Round(physTL.Y);
+            int right = (int)Math.Round(physBR.X);
+            int bottom = (int)Math.Round(physBR.Y);
+            var rc = new Rectangle(
+                left,
+                top,
+                Math.Max(1, right - left),
+                Math.Max(1, bottom - top));
+
+            // 截图前先隐藏上下左右/四角手柄和右上角状态点，并等待 WPF RenderThread 与 DWM 合成生效，避免入画；截图后立即恢复。
+            bool hideOverlays = _selectionBorderWindow != null
+                && _selectionBorderWindow.IsVisible
+                && _selectionBorderWindow.HasCaptureOverlays;
+            if (hideOverlays)
+            {
+                _selectionBorderWindow.HideCaptureOverlays();
+                ScreenCaptureHelper.FlushOverlayComposition(_selectionBorderWindow);
+            }
+
+            Bitmap bmp;
+            try
+            {
+                bmp = ScreenCaptureHelper.CaptureRegion(rc);
+            }
+            finally
+            {
+                if (hideOverlays)
+                    _selectionBorderWindow.RestoreCaptureOverlays();
+            }
+
+            if (bmp == null)
+                return null;
+
+            // 选区截图会带上叠加在选区上的红框，按当前 DPI 换算线宽把四周裁掉
+            var dpiMatrix = ScreenCaptureHelper.GetDpiScale(this);
+            double dpiScale = dpiMatrix.M11 > 0 ? dpiMatrix.M11 : 1.0;
+            ScreenCaptureHelper.GetCropBorders(dpiScale, out var cropLeft, out var cropTop, out var cropRight, out var cropBottom);
+            var cropped = ScreenCaptureHelper.StripBorder(bmp, cropLeft, cropTop, cropRight, cropBottom);
+            if (!ReferenceEquals(cropped, bmp))
+            {
+                bmp.Dispose();
+                bmp = cropped;
+            }
+
+            return bmp;
         }
 
         private async Task<String> SaveCapture(Bitmap bmp, ImageDecoder.MetadataResult meta, bool overwrite = false)
@@ -1028,7 +1086,8 @@ namespace screen_file_transmit
             _disableUpscaleUsed = false;
             _cursorSaved = false;
             _cursorMoved = false;
-            _lastCapture?.Dispose();
+            // 只换引用，不释放：旧的 _lastCapture 可能仍被 AutoFlipTick 持有，
+            // 那边会自己 Dispose（见 AutoFlipTick 各分支的 bmp.Dispose()）。
             _lastCapture = bmp;
             UpdateActionButtonState();
 
@@ -1176,6 +1235,21 @@ namespace screen_file_transmit
         }
 
         private void AutoFlipTick(object sender, EventArgs e)
+        {
+            if (!_isAutoFlipping || _isAutoFlipTickRunning) return;
+
+            _isAutoFlipTickRunning = true;
+            try
+            {
+                AutoFlipTickCore();
+            }
+            finally
+            {
+                _isAutoFlipTickRunning = false;
+            }
+        }
+
+        private void AutoFlipTickCore()
         {
             if (!_isAutoFlipping) return;
 
@@ -1715,7 +1789,7 @@ namespace screen_file_transmit
             StopAutoFlip();
             _expandDelayTimer?.Stop();
             _collapseDelayTimer?.Stop();
-            _lastCapture?.Dispose();
+            // 不在这里 Dispose：_lastCapture 指向它，且它可能仍被 AutoFlipTick 持有
             _lastCapture = null;
             if (_selectionBorderWindow != null)
                 _selectionBorderWindow.Resized -= OnSelectionBorderResized;

@@ -38,6 +38,9 @@ namespace screen_file_transmit
         [DllImport("dwmapi.dll")]
         public static extern int DwmGetWindowAttribute(IntPtr hwnd, uint dwAttribute, out int pvAttribute, int cbAttribute);
 
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmFlush();
+
         public static bool TryGetExtendedFrameBounds(IntPtr hwnd, out RECT rect)
         {
             rect = new RECT();

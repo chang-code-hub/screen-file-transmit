@@ -75,7 +75,26 @@ namespace qr_codec_test
                 return;
             }
 
-                        if (args.Length > 2 && args[0] == "--underfull")
+            if (args.Length > 1 && args[0] == "--stripborder")
+            {
+                var stripArgs = new string[args.Length - 1];
+                Array.Copy(args, 1, stripArgs, 0, stripArgs.Length);
+                ProbeStripBorder.Run(stripArgs);
+                return;
+            }
+
+            if (args.Length > 1 && args[0] == "--side")
+            {
+                for (int i = 1; i < args.Length; i++)
+                {
+                    try { ProbeBarcodeSide.Run(args[i]); }
+                    catch (Exception ex) { Console.WriteLine("SIDE FAIL: " + ex); }
+                    Console.WriteLine("========================================");
+                }
+                return;
+            }
+
+            if (args.Length > 2 && args[0] == "--underfull")
             {
                 ProbeUnderfull.Run(args[1], args[2]);
                 return;

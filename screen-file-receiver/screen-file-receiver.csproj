@@ -48,5 +48,6 @@
 	</ItemGroup>
 	<PropertyGroup>
 		<OutDir>bin\$(Configuration)</OutDir>
+		<ApplicationManifest>app.manifest</ApplicationManifest>
 	</PropertyGroup>
 </Project>
