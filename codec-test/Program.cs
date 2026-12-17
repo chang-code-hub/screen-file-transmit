@@ -64,6 +64,12 @@ namespace qr_codec_test
                 return;
             }
 
+            if (args.Length > 5 && args[0] == "--cellfail")
+            {
+                ProbeCellFail.Run(args[1], int.Parse(args[2]), int.Parse(args[3]), int.Parse(args[4]), int.Parse(args[5]));
+                return;
+            }
+
             if (args.Length > 1 && args[0] == "--qrd")
             {
                 ProbeQrDiag.Run(args[1]);

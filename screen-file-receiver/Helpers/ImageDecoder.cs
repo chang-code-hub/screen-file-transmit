@@ -2025,7 +2025,135 @@ namespace screen_file_transmit
                 Cv2.WaitKey();
             }
 #endif
+            // 最后尝试: 模块网格重采样（应对 ZXing.Net 对细模块采样不准）
+            string resampled = TryGridResampleDecode(image);
+            if (!string.IsNullOrEmpty(resampled)) return resampled;
             return null;
+        }
+
+        /// <summary>
+        /// 模块网格重采样解码：找符号 bbox → 估模块数 N → 按模块中心采样 → 渲染干净图 → ZXing 解码。
+        /// 应对 ZXing.Net 0.16.9 对细模块（~3px/module）采样不准导致的解码失败。
+        /// </summary>
+        private static string TryGridResampleDecode(Mat image)
+        {
+            try
+            {
+                using (Mat gray = new Mat())
+                {
+                    if (image.Channels() == 3) Cv2.CvtColor(image, gray, ColorConversionCodes.BGR2GRAY);
+                    else if (image.Channels() == 4) Cv2.CvtColor(image, gray, ColorConversionCodes.BGRA2GRAY);
+                    else image.CopyTo(gray);
+
+                    int w = gray.Width, h = gray.Height;
+                    int[] rowCnt = new int[h];
+                    int[] colCnt = new int[w];
+                    for (int y = 0; y < h; y++)
+                        for (int x = 0; x < w; x++)
+                            if (gray.At<byte>(y, x) < 128) { rowCnt[y]++; colCnt[x]++; }
+
+                    LongestRun(rowCnt, (int)(0.2 * w), out int r0, out int r1);
+                    LongestRun(colCnt, (int)(0.2 * h), out int c0, out int c1);
+                    if (r1 < r0 || c1 < c0) return null;
+
+                    int bw = c1 - c0 + 1, bh = r1 - r0 + 1;
+                    int[] table = { 10,12,14,16,18,20,22,24,26,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128,132,136,140,144 };
+                    foreach (int n in table)
+                    {
+                        if (bw / n < 2 || bh / n < 2) continue;
+                        bool[,] grid = new bool[n, n];
+                        for (int r = 0; r < n; r++)
+                        {
+                            int sy = r0 + (int)Math.Round((r + 0.5) * bh / n);
+                            for (int c = 0; c < n; c++)
+                            {
+                                int sx = c0 + (int)Math.Round((c + 0.5) * bw / n);
+                                grid[r, c] = gray.At<byte>(sy, sx) < 128;
+                            }
+                        }
+                        if (!CheckBorder(grid, n)) continue;
+                        string result = RenderAndDecode(grid, n);
+                        if (!string.IsNullOrEmpty(result)) return result;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static void LongestRun(int[] counts, int threshold, out int start, out int end)
+        {
+            start = 0; end = -1;
+            int bestLen = 0, curStart = -1;
+            for (int i = 0; i < counts.Length; i++)
+            {
+                if (counts[i] > threshold)
+                {
+                    if (curStart < 0) curStart = i;
+                }
+                else
+                {
+                    if (curStart >= 0)
+                    {
+                        int len = i - curStart;
+                        if (len > bestLen) { bestLen = len; start = curStart; end = i - 1; }
+                        curStart = -1;
+                    }
+                }
+            }
+            if (curStart >= 0)
+            {
+                int len = counts.Length - curStart;
+                if (len > bestLen) { bestLen = len; start = curStart; end = counts.Length - 1; }
+            }
+        }
+
+        private static bool CheckBorder(bool[,] grid, int n)
+        {
+            int leftDark = 0;
+            for (int r = 0; r < n; r++) if (grid[r, 0]) leftDark++;
+            if (leftDark < 0.9 * n) return false;
+            int bottomDark = 0;
+            for (int c = 0; c < n; c++) if (grid[n - 1, c]) bottomDark++;
+            if (bottomDark < 0.9 * n) return false;
+            int topTrans = 0;
+            for (int c = 1; c < n; c++) if (grid[0, c] != grid[0, c - 1]) topTrans++;
+            if (topTrans < 0.7 * n) return false;
+            int rightTrans = 0;
+            for (int r = 1; r < n; r++) if (grid[r, n - 1] != grid[r - 1, n - 1]) rightTrans++;
+            if (rightTrans < 0.7 * n) return false;
+            return true;
+        }
+
+        private static string RenderAndDecode(bool[,] grid, int n)
+        {
+            const int scale = 8, quiet = 4;
+            int size = (n + 2 * quiet) * scale;
+            byte[] lum = new byte[size * size];
+            for (int i = 0; i < lum.Length; i++) lum[i] = 255;
+            for (int r = 0; r < n; r++)
+                for (int c = 0; c < n; c++)
+                    if (grid[r, c])
+                    {
+                        int y0 = (quiet + r) * scale, x0 = (quiet + c) * scale;
+                        for (int dy = 0; dy < scale; dy++)
+                            for (int dx = 0; dx < scale; dx++)
+                                lum[(y0 + dy) * size + (x0 + dx)] = 0;
+                    }
+            var source = new RGBLuminanceSource(lum, size, size, RGBLuminanceSource.BitmapFormat.Gray8);
+            var binary = new BinaryBitmap(new HybridBinarizer(source));
+            var hints = new Dictionary<DecodeHintType, object>
+            {
+                { DecodeHintType.CHARACTER_SET, "ISO-8859-1" },
+                { DecodeHintType.TRY_HARDER, true }
+            };
+            try
+            {
+                var reader = new DataMatrixReader();
+                var result = reader.decode(binary, hints);
+                return result?.Text;
+            }
+            catch { return null; }
         }
 
         public static void SaveBinaryBitmapAsImage(BinaryBitmap binaryBitmap, string filePath)
