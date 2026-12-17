@@ -494,6 +494,33 @@ namespace screen_file_transmit
                 if (HasSatisfiedBarcodes(hits, requireDollarPrefix, minExpectedCodes))
                     return;
 
+                // Tier 2.5：先二值化再解码。横向水印线/表格线会拉低 ZXing 全局直方图的黑白点估计，
+                // 导致扫描线误判；Otsu / Adaptive 把黑条(0~40)与白空(>150)干净切开后即可直接命中。
+                using (Mat bin = new Mat())
+                {
+                    Cv2.Threshold(rotGray, bin, 0, 255, ThresholdTypes.Binary | ThresholdTypes.Otsu);
+                    byte[] binBytes = MatToGrayBytes(bin);
+                    AddDecodedResults(
+                        DecodeCode128Multi(binBytes, bin.Width, bin.Height, hardReader),
+                        rotGray, cropOffsetX, rawImg.Width, rawImg.Height, seenTexts, hits);
+                }
+
+                if (HasSatisfiedBarcodes(hits, requireDollarPrefix, minExpectedCodes))
+                    return;
+
+                using (Mat adap = new Mat())
+                {
+                    Cv2.AdaptiveThreshold(rotGray, adap, 255, AdaptiveThresholdTypes.GaussianC,
+                        ThresholdTypes.Binary, 31, 10);
+                    byte[] adapBytes = MatToGrayBytes(adap);
+                    AddDecodedResults(
+                        DecodeCode128Multi(adapBytes, adap.Width, adap.Height, hardReader),
+                        rotGray, cropOffsetX, rawImg.Width, rawImg.Height, seenTexts, hits);
+                }
+
+                if (HasSatisfiedBarcodes(hits, requireDollarPrefix, minExpectedCodes))
+                    return;
+
                 // Tier 3：基于方向梯度定位条码候选带，做行投影降噪、2x 横向放大、二值化与微倾角重试
                 var bands = LocateBarcodeBands(rotGray, debug);
                 foreach (var band in bands)
@@ -518,7 +545,20 @@ namespace screen_file_transmit
                     {
                         byte[] scaledBytes = MatToGrayBytes(candidate);
                         var results = DecodeCode128Multi(scaledBytes, candidate.Width, candidate.Height, hardReader);
-                        if (results == null) continue;
+                        if (results == null) results = new Result[0];
+
+                        // 再试一次 Otsu 二值化（水印线/低对比度场景）
+                        if (!HasSatisfiedBarcodes(hits, requireDollarPrefix, minExpectedCodes))
+                        {
+                            using (Mat candBin = new Mat())
+                            {
+                                Cv2.Threshold(candidate, candBin, 0, 255, ThresholdTypes.Binary | ThresholdTypes.Otsu);
+                                byte[] candBinBytes = MatToGrayBytes(candBin);
+                                var binResults = DecodeCode128Multi(candBinBytes, candBin.Width, candBin.Height, hardReader);
+                                if (binResults != null && binResults.Length > 0)
+                                    results = results.Concat(binResults).ToArray();
+                            }
+                        }
 
                         foreach (var r in results)
                         {
@@ -526,11 +566,13 @@ namespace screen_file_transmit
                                 continue;
 
                             var approxRect = EstimateRotatedRectFromResult(r, candidate.Width, candidate.Height);
+                            int yPad = Math.Abs(angle) > 0.01 ? Math.Max(16, (int)Math.Ceiling(rotGray.Width * 0.05)) : 0;
+                            int unscaledY = Math.Max(0, approxRect.Y - yPad);
                             var unscaledRect = new Rect(
                                 Math.Max(0, approxRect.X / 2),
-                                Math.Max(0, approxRect.Y),
+                                unscaledY,
                                 Math.Max(1, Math.Min(rotGray.Width - approxRect.X / 2, approxRect.Width / 2)),
-                                Math.Max(1, Math.Min(rotGray.Height - approxRect.Y, approxRect.Height)));
+                                Math.Max(1, Math.Min(rotGray.Height - unscaledY, approxRect.Height)));
 
                             hits.Add(new BarcodeHit
                             {
@@ -717,14 +759,17 @@ namespace screen_file_transmit
             if (pw <= 10 || ph <= 3)
                 return null;
 
+            string dr;
             using (Mat roi = new Mat(rotGray, new Rect(px, py, pw, ph)))
             {
                 // A: 裁剪后的紧致 ROI 直接 TryHarder（扫描线更密集）
-                var dr = DecodeSingle(roi, hardReader);
+                dr = DecodeSingle(roi, hardReader);
                 if (dr != null) return dr;
 
-                // B: 沿条码高度方向均值投影，消除水印刷痕与随机噪点
-                dr = DecodeByRowProjection(roi, band.Height, hardReader);
+                // B: 沿条码高度方向逐列取中值投影，彻底消除横向水印线、划痕与随机噪点
+                int coreY = Math.Min(roi.Height - 1, Math.Max(0, (roi.Height - band.Height) / 2 + 1));
+                int coreH = Math.Max(1, Math.Min(roi.Height - coreY, band.Height - 2));
+                dr = DecodeByRowMedian(roi, coreY, coreH, hardReader);
                 if (dr != null) return dr;
 
                 // C: 原 ROI 2x 横向放大 + Otsu 二值化
@@ -739,17 +784,30 @@ namespace screen_file_transmit
                     dr = DecodeSingle(binRoi, hardReader);
                     if (dr != null) return dr;
                 }
+            }
 
-                // D: 对定位出的条码带做微倾角矫正 + 行投影（应对拍照/截图轻微歪斜）
-                foreach (double angle in new[] { -2.0, 2.0, -4.0, 4.0 })
+            // D: 对定位出的条码带做微倾角矫正 + 紧致行中值投影（应对拍照/截图轻微歪斜）
+            // 旋转时按条码宽度预留足够上下白边，避免两端被裁切
+            int deskewPadY = Math.Max(6, (int)Math.Ceiling(band.Width * 0.06));
+            int dpx = Math.Max(0, band.X - padX);
+            int dpy = Math.Max(0, band.Y - deskewPadY);
+            int dpw = Math.Min(rotGray.Width - dpx, band.Width + 2 * padX);
+            int dph = Math.Min(rotGray.Height - dpy, band.Height + 2 * deskewPadY);
+            if (dpw > 10 && dph > 3)
+            {
+                using (Mat deskewRoi = new Mat(rotGray, new Rect(dpx, dpy, dpw, dph)))
                 {
-                    using (Mat deskewed = RotateMat(roi, angle))
+                    foreach (double angle in new[] { 2.0, -2.0, 4.0, -4.0 })
                     {
-                        dr = DecodeSingle(deskewed, hardReader);
-                        if (dr != null) return dr;
+                        using (Mat deskewed = RotateMat(deskewRoi, angle))
+                        {
+                            dr = DecodeSingle(deskewed, hardReader);
+                            if (dr != null) return dr;
 
-                        dr = DecodeByRowProjection(deskewed, band.Height, hardReader);
-                        if (dr != null) return dr;
+                            FindTightRows(deskewed, out int tightY, out int tightH);
+                            dr = DecodeByRowMedian(deskewed, tightY, tightH, hardReader);
+                            if (dr != null) return dr;
+                        }
                     }
                 }
             }
@@ -757,20 +815,103 @@ namespace screen_file_transmit
             return null;
         }
 
-        private static string DecodeByRowProjection(Mat roi, int bandHeight, BarcodeReader hardReader)
+        private static void FindTightRows(Mat img, out int startY, out int height)
         {
-            using (Mat avgRow = new Mat())
-            using (Mat normRow = new Mat())
+            startY = 0;
+            height = img.Height;
+            if (img == null || img.Empty() || img.Height <= 4)
+                return;
+
+            using (Mat gx = new Mat())
+            {
+                Cv2.Sobel(img, gx, MatType.CV_16S, 1, 0, ksize: 1);
+                Cv2.ConvertScaleAbs(gx, gx);
+                byte[] buf = MatToGrayBytes(gx);
+                int w = gx.Width;
+                int h = gx.Height;
+                double[] rowE = new double[h];
+                double maxE = 0;
+                for (int y = 0; y < h; y++)
+                {
+                    long sum = 0;
+                    int off = y * w;
+                    for (int x = 0; x < w; x++) sum += buf[off + x];
+                    rowE[y] = sum / (double)w;
+                    if (rowE[y] > maxE) maxE = rowE[y];
+                }
+
+                if (maxE < 10.0)
+                    return;
+
+                double thr = Math.Max(10.0, maxE * 0.45);
+                int bestStart = 0, bestLen = 0;
+                int curStart = -1;
+                for (int y = 0; y < h; y++)
+                {
+                    if (rowE[y] >= thr)
+                    {
+                        if (curStart < 0) curStart = y;
+                    }
+                    else if (curStart >= 0)
+                    {
+                        int len = y - curStart;
+                        if (len > bestLen) { bestLen = len; bestStart = curStart; }
+                        curStart = -1;
+                    }
+                }
+                if (curStart >= 0)
+                {
+                    int len = h - curStart;
+                    if (len > bestLen) { bestLen = len; bestStart = curStart; }
+                }
+
+                if (bestLen >= 6)
+                {
+                    startY = bestStart;
+                    height = bestLen;
+                }
+            }
+        }
+
+        private static string DecodeByRowMedian(Mat roi, int startY, int coreH, BarcodeReader hardReader)
+        {
+            if (roi == null || roi.Empty() || roi.Width <= 4 || roi.Height <= 2)
+                return null;
+
+            startY = Math.Max(0, Math.Min(roi.Height - 1, startY));
+            coreH = Math.Max(1, Math.Min(roi.Height - startY, coreH));
+
+            int w = roi.Width;
+            byte[] src = MatToGrayBytes(roi);
+            byte[] row = new byte[w];
+            int[] hist = new int[256];
+            int half = coreH / 2;
+
+            for (int x = 0; x < w; x++)
+            {
+                Array.Clear(hist, 0, 256);
+                for (int y = startY; y < startY + coreH; y++)
+                    hist[src[y * w + x]]++;
+
+                int acc = 0;
+                byte med = 0;
+                for (int v = 0; v < 256; v++)
+                {
+                    acc += hist[v];
+                    if (acc > half)
+                    {
+                        med = (byte)v;
+                        break;
+                    }
+                }
+                row[x] = med;
+            }
+
+            using (Mat rowMat = new Mat(1, w, MatType.CV_8UC1))
             using (Mat tiled = new Mat())
             {
-                int coreY = Math.Min(roi.Height - 1, Math.Max(0, (roi.Height - bandHeight) / 2 + 1));
-                int coreH = Math.Max(1, Math.Min(roi.Height - coreY, bandHeight - 2));
-                using (Mat core = new Mat(roi, new Rect(0, coreY, roi.Width, coreH)))
-                {
-                    Cv2.Reduce(core, avgRow, ReduceDimension.Row, ReduceTypes.Avg, (int)MatType.CV_32FC1);
-                }
-                Cv2.Normalize(avgRow, normRow, 0, 255, NormTypes.MinMax, (int)MatType.CV_8UC1);
-                Cv2.Repeat(normRow, 24, 1, tiled);
+                System.Runtime.InteropServices.Marshal.Copy(row, 0, rowMat.Data, w);
+                Cv2.Repeat(rowMat, 24, 1, tiled);
 
                 var dr = DecodeSingle(tiled, hardReader);
                 if (dr != null) return dr;
@@ -815,10 +956,18 @@ namespace screen_file_transmit
             Mat working = new Mat();
             if (Math.Abs(angleDegrees) > 0.01)
             {
-                var center = new Point2f(rotGray.Width / 2f, rotGray.Height / 2f);
-                using (Mat m = Cv2.GetRotationMatrix2D(center, angleDegrees, 1.0))
+                // 旋转前在上下补白边，避免倾角下条码两端被裁切（倾角越大摆动越大）
+                int pad = Math.Max(16, (int)Math.Ceiling(rotGray.Width * 0.05));
+                using (Mat padded = new Mat(rotGray.Rows + 2 * pad, rotGray.Cols, rotGray.Type(), Scalar.All(255)))
                 {
-                    Cv2.WarpAffine(rotGray, working, m, rotGray.Size(), InterpolationFlags.Linear, BorderTypes.Constant, Scalar.All(255));
+                    using (var roi = new Mat(padded, new Rect(0, pad, rotGray.Cols, rotGray.Rows)))
+                        rotGray.CopyTo(roi);
+
+                    var center = new Point2f(padded.Width / 2f, padded.Height / 2f);
+                    using (Mat m = Cv2.GetRotationMatrix2D(center, angleDegrees, 1.0))
+                    {
+                        Cv2.WarpAffine(padded, working, m, padded.Size(), InterpolationFlags.Linear, BorderTypes.Constant, Scalar.All(255));
+                    }
                 }
             }
             else
@@ -2620,9 +2769,10 @@ namespace screen_file_transmit
 
                         int yOverlap = Math.Min(current.Bottom, next.Bottom) - Math.Max(current.Y, next.Y);
                         int minHeight = Math.Min(current.Height, next.Height);
+                        double centerDiff = Math.Abs((current.Y + current.Height * 0.5) - (next.Y + next.Height * 0.5));
                         int xGap = Math.Max(next.X - current.Right, current.X - next.Right);
 
-                        if (yOverlap >= minHeight * 0.4 && xGap <= xGapThreshold)
+                        if (yOverlap >= minHeight * 0.4 && centerDiff <= minHeight * 0.45 && xGap <= xGapThreshold)
                         {
                             int newX = Math.Min(current.X, next.X);
                             int newY = Math.Min(current.Y, next.Y);
@@ -2699,11 +2849,94 @@ namespace screen_file_transmit
 
                 int xGap = Math.Max(20, rotGray.Width / 25);
                 var merged = MergeHorizontallyAlignedRects(rawRects, xGapThreshold: xGap);
+
+                // 对高度偏大的候选带按行梯度能量切分，避免水印横线或倾斜导致多个条码合并成一个大框
+                byte[] gradXBytes = MatToGrayBytes(gradX);
+                int gw = gradX.Width;
+                var splitBands = new List<Rect>();
+                foreach (var band in merged)
+                {
+                    if (band.Height > 42)
+                    {
+                        var subBands = SplitBandByRowEnergy(band, gradXBytes, gw);
+                        if (subBands.Count >= 2)
+                        {
+                            splitBands.AddRange(subBands);
+                            continue;
+                        }
+                    }
+                    splitBands.Add(band);
+                }
+
                 // 优先按面积降序，确保真实条码带先被尝试
-                result.AddRange(merged.OrderByDescending(r => r.Width * r.Height));
+                result.AddRange(splitBands.OrderByDescending(r => r.Width * r.Height));
             }
 
             return result;
+        }
+
+        private static List<Rect> SplitBandByRowEnergy(Rect band, byte[] gradXBytes, int imgWidth)
+        {
+            var subBands = new List<Rect>();
+            int h = band.Height;
+            if (h < 20 || band.Width <= 0)
+                return subBands;
+
+            double[] rawE = new double[h];
+            double maxE = 0;
+            for (int dy = 0; dy < h; dy++)
+            {
+                int rowOff = (band.Y + dy) * imgWidth + band.X;
+                long sum = 0;
+                for (int dx = 0; dx < band.Width; dx++)
+                    sum += gradXBytes[rowOff + dx];
+                rawE[dy] = sum / (double)band.Width;
+            }
+
+            // 5 行滑动平均，抑制 1-2px 横向水印线尖峰，同时保留条码主体平台
+            double[] smooth = new double[h];
+            for (int dy = 0; dy < h; dy++)
+            {
+                int y0 = Math.Max(0, dy - 2);
+                int y1 = Math.Min(h - 1, dy + 2);
+                double sum = 0;
+                for (int k = y0; k <= y1; k++) sum += rawE[k];
+                smooth[dy] = sum / (y1 - y0 + 1);
+                if (smooth[dy] > maxE) maxE = smooth[dy];
+            }
+
+            if (maxE < 12.0)
+                return subBands;
+
+            double thr = Math.Max(12.0, maxE * 0.35);
+            int segStart = -1;
+            for (int dy = 0; dy < h; dy++)
+            {
+                if (smooth[dy] >= thr)
+                {
+                    if (segStart < 0) segStart = dy;
+                }
+                else if (segStart >= 0)
+                {
+                    AddTrimmedSubBand(subBands, band, segStart, dy - 1);
+                    segStart = -1;
+                }
+            }
+            if (segStart >= 0)
+                AddTrimmedSubBand(subBands, band, segStart, h - 1);
+
+            return subBands;
+        }
+
+        private static void AddTrimmedSubBand(List<Rect> list, Rect band, int relStart, int relEnd)
+        {
+            // 5 行平滑会向两侧各扩宽 2px，向内收紧 2px 恢复真实边界
+            int s = relStart + 2;
+            int e = relEnd - 2;
+            if (e - s + 1 >= 10)
+            {
+                list.Add(new Rect(band.X, band.Y + s, band.Width, e - s + 1));
+            }
         }
 
         /// <summary>
