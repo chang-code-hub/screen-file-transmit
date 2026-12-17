@@ -279,21 +279,44 @@ function publishPackage(pkgKey, mode) {
   }
 }
 
+function isFileDirty(relativePath) {
+  try {
+    execSync(`git diff --quiet -- "${relativePath}"`, { cwd: rootDir, stdio: 'ignore' });
+    return false;
+  } catch {
+    return true; // non-zero exit => file has unstaged changes
+  }
+}
+
 function gitCommitAndTag(changes, mode) {
-  if (mode !== 'publish' || changes.length === 0) {
+  if (mode !== 'publish') {
+    return;
+  }
+
+  // AssemblyInfo.cs is rewritten on every run (version injection), so stage it
+  // whenever it is dirty — even if package.json itself did not change.
+  const assemblyPaths = Object.values(packages)
+    .map(p => p.assemblyInfo)
+    .filter(p => isFileDirty(p));
+
+  if (changes.length === 0 && assemblyPaths.length === 0) {
     return;
   }
 
   const paths = changes.map(c => path.join('npm', c.dir, 'package.json'));
+  // AssemblyInfo.cs must be committed together with package.json so the
+  // injected version stays in sync with the published version.
+  for (const p of assemblyPaths) {
+    if (!paths.includes(p)) paths.push(p);
+  }
   execSync(`git add ${paths.map(p => `"${p}"`).join(' ')}`, {
     cwd: rootDir,
     stdio: 'inherit',
   });
 
-  const lines = ['publish: bump version', ''];
-  for (const c of changes) {
-    lines.push(`- ${c.name}: ${c.oldVersion} → ${c.newVersion}`);
-  }
+  const lines = changes.length > 0
+    ? ['publish: bump version', '', ...changes.map(c => `- ${c.name}: ${c.oldVersion} → ${c.newVersion}`)]
+    : ['publish: update AssemblyInfo.cs'];
   const msg = lines.join('\n');
 
   execSync('git commit -F -', {
