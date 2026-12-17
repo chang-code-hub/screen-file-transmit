@@ -349,33 +349,28 @@ namespace screen_file_transmit
             return true;
         }
 
+        private const double SideStripMinRatio = 1.0 / 10.0;
+        private const double SideStripWideRatio = 1.0 / 6.0;
+
         /// <summary>
-        /// 截取图像左侧或右侧 1/10 区域，水平拉宽 5 倍
+        /// 截取图像左侧或右侧 1/10 区域，水平拉宽 3 倍（供外部诊断工具 ProbeBarcodeSide 使用）。
         /// </summary>
         public static Mat StretchSideRegion(Mat image, bool takeLeft)
         {
             if (image == null || image.Empty())
                 return null;
 
-            int cropWidth = image.Width / 10;
-            if (cropWidth < 1)
-                cropWidth = 1;
+            int cropWidth = Math.Max(1, image.Width / 10);
+            Rect cropRect = takeLeft
+                ? new Rect(0, 0, cropWidth, image.Height)
+                : new Rect(image.Width - cropWidth, 0, cropWidth, image.Height);
 
-            Rect cropRect;
-            if (takeLeft)
+            using (Mat cropped = new Mat(image, cropRect))
             {
-                cropRect = new Rect(0, 0, cropWidth, image.Height);
+                Mat stretched = new Mat();
+                Cv2.Resize(cropped, stretched, new Size(cropWidth * 3, image.Height), 0, 0, InterpolationFlags.Linear);
+                return stretched;
             }
-            else
-            {
-                cropRect = new Rect(image.Width - cropWidth, 0, cropWidth, image.Height);
-            }
-
-            Mat cropped = new Mat(image, cropRect);
-            Mat stretched = new Mat();
-            Cv2.Resize(cropped, stretched, new Size(cropWidth * 3, image.Height), 0, 0, InterpolationFlags.Linear);
-
-            return stretched;
         }
 
         public static List<string> DetectBarcodes(string imageFile, bool isLeft = true, bool debug = false)
@@ -384,7 +379,7 @@ namespace screen_file_transmit
             {
                 if (rawImg.Empty())
                 {
-                    Console.WriteLine("  Failed to load image.");
+                    if (debug) Console.WriteLine("  Failed to load image.");
                     return new List<string>();
                 }
 
@@ -394,7 +389,6 @@ namespace screen_file_transmit
 
         /// <summary>
         /// 条码检测结果：原图坐标系下的外接矩形 + 解码文本。
-        /// Rect 已从「拉伸+旋转」坐标系映射回原图坐标系。
         /// </summary>
         public struct BarcodeHit
         {
@@ -404,93 +398,455 @@ namespace screen_file_transmit
 
         public static List<string> DetectBarcodes(Mat rawImg, bool isLeft = true, bool debug = false)
         {
-            var hits = DetectBarcodesWithRects(rawImg, isLeft, debug);
-            var results = new List<string>();
+            int minExpected = isLeft ? 1 : 2;
+            var hits = DetectBarcodesCore(rawImg, isLeft, minExpected, requireDollarPrefix: isLeft, debug: debug);
+            var results = new List<string>(hits.Count);
             foreach (var h in hits)
             {
-                if (h.Text != null)
+                if (!string.IsNullOrEmpty(h.Text))
                 {
                     results.Add(h.Text);
-                    Console.WriteLine($"    DECODED: {h.Text}");
+                    if (debug) Console.WriteLine($"    DECODED: {h.Text}");
                 }
             }
             return results;
         }
 
         /// <summary>
-        /// 检测一侧的竖排 Code128 条码，返回原文本和**原图坐标**的外接矩形。
-        /// 内部流程与 DetectBarcodes 完全一致：裁 1/10 宽 → 水平拉 3 倍 → 逆时针转 90° → DetectBarcodesInRoi，
-        /// 只是额外把旋转坐标系下的矩形映射回原图坐标系。
+        /// 检测一侧的竖排 Code128 条码，返回原文本和原图坐标系下的外接矩形。
         /// </summary>
         public static List<BarcodeHit> DetectBarcodesWithRects(Mat rawImg, bool isLeft = true, bool debug = false)
         {
+            int minExpected = isLeft ? 1 : 2;
+            return DetectBarcodesCore(rawImg, isLeft, minExpected, requireDollarPrefix: isLeft, debug: debug);
+        }
+
+        private static bool HasSatisfiedBarcodes(List<BarcodeHit> hits, bool requireDollarPrefix, int minExpectedCodes)
+        {
+            if (hits.Count < minExpectedCodes)
+                return false;
+
+            if (requireDollarPrefix)
+                return hits.Any(h => !string.IsNullOrEmpty(h.Text) && h.Text.StartsWith("$"));
+
+            return hits.Any(h => !string.IsNullOrEmpty(h.Text) && h.Text.StartsWith("#"))
+                && hits.Count(h => !string.IsNullOrEmpty(h.Text)) >= 2;
+        }
+
+        private static List<BarcodeHit> DetectBarcodesCore(
+            Mat rawImg,
+            bool isLeft,
+            int minExpectedCodes,
+            bool requireDollarPrefix,
+            bool debug)
+        {
             var hits = new List<BarcodeHit>();
+            if (rawImg == null || rawImg.Empty())
+                return hits;
 
-            var img = StretchSideRegion(rawImg, isLeft);
-            if (img == null || img.Empty()) return hits;
-
-            Mat rotated = new Mat();
-            Cv2.Rotate(img, rotated, RotateFlags.Rotate90Counterclockwise);
-
-            // DetectBarcodesInRoi 的 roiOffset 仅用于原样回传，检测时只用 roi 本身
-            var roiOffset = new Rect(0, 0, rotated.Width, rotated.Height);
-            var found = DetectBarcodesInRoi(rotated, isLeft ? "Left" : "Right", roiOffset, debug);
-
-            var reader = new BarcodeReader();
-            reader.Options.TryHarder = true;
-            reader.Options.PossibleFormats = new[] { BarcodeFormat.CODE_128 };
-
-            foreach (var r in found)
+            // 先用默认 1/10 边带快速扫描，未找齐时自动扩展到 1/6 边带重试
+            double[] ratios = { SideStripMinRatio, SideStripWideRatio };
+            foreach (double ratio in ratios)
             {
-                string text = null;
-                using (var barcodeRoi = new Mat(rotated, r))
-                using (var bitmap = OpenCvSharp.Extensions.BitmapConverter.ToBitmap(barcodeRoi))
-                {
-                    var decodeResult = reader.Decode(bitmap);
-                    if (decodeResult != null) text = decodeResult.Text;
-                }
-
-                hits.Add(new BarcodeHit
-                {
-                    Rect = MapRotatedRectToOriginal(r, isLeft, img.Width, img.Height, rawImg.Width, rawImg.Height),
-                    Text = text
-                });
+                DetectBarcodesInStrip(rawImg, isLeft, ratio, minExpectedCodes, requireDollarPrefix, debug, hits);
+                if (HasSatisfiedBarcodes(hits, requireDollarPrefix, minExpectedCodes))
+                    break;
             }
-
-            rotated.Dispose();
-            img.Dispose();
 
             return hits;
         }
 
-        /// <summary>
-        /// 把「裁剪+拉伸+逆时针转90°」坐标系下的矩形映射回原图坐标系。
-        /// 流程：原图裁 origW/10 宽 → 水平拉 3 倍（stretchedW×stretchedH）→ np.rot90(CCW)。
-        /// np.rot90(CCW) 的像素映射：dst[i,j] = src[j, W-1-i]，逆映射 src[r,c] = dst[W-1-c, r]。
-        /// 因此对旋转图矩形 (x1..x2, y1..y2)：
-        ///   拉伸图 src_x 范围 = (stretchedW-1-y2) .. (stretchedW-1-y1)
-        ///   拉伸图 src_y 范围 = x1 .. x2
-        /// 再把拉伸图坐标除以 3，并加上裁剪偏移，回到原图。
-        /// </summary>
-        private static Rect MapRotatedRectToOriginal(Rect r, bool isLeft,
-            double stretchedW, double stretchedH, int origW, int origH)
+        private static void DetectBarcodesInStrip(
+            Mat rawImg,
+            bool isLeft,
+            double stripRatio,
+            int minExpectedCodes,
+            bool requireDollarPrefix,
+            bool debug,
+            List<BarcodeHit> hits)
         {
-            const double stretch = 3.0;
+            int cropWidth = Math.Min(rawImg.Width, Math.Max(80, (int)Math.Ceiling(rawImg.Width * stripRatio)));
+            int cropOffsetX = isLeft ? 0 : (rawImg.Width - cropWidth);
+            var seenTexts = new HashSet<string>(hits.Where(h => !string.IsNullOrEmpty(h.Text)).Select(h => h.Text), StringComparer.Ordinal);
 
-            double x1 = r.X, y1 = r.Y, x2 = r.Right - 1, y2 = r.Bottom - 1;
+            using (Mat rotGray = ExtractSideGrayRotated(rawImg, cropOffsetX, cropWidth))
+            {
+                if (rotGray == null || rotGray.Empty())
+                    return;
 
-            // 旋转图 → 拉伸图（注意：旋转图的 y 对应拉伸图的 x）
-            double sL = stretchedW - 1 - y2;
-            double sR = stretchedW - 1 - y1;
-            double sT = x1;
-            double sB = x2;
+                byte[] grayBytes = MatToGrayBytes(rotGray);
+                var fastReader = CreateCode128Reader(tryHarder: false);
 
-            // 拉伸图 → 原图：除以 stretch，再加上裁剪偏移
-            double cropOffsetX = isLeft ? 0 : (origW - origW / 10.0);
-            int ix = (int)Math.Round(sL / stretch + cropOffsetX);
-            int iy = (int)Math.Round(sT / stretch);
-            int iw = (int)Math.Round((sR - sL) / stretch);
-            int ih = (int)Math.Round((sB - sT) / stretch);
+                // Tier 1：直接在旋转灰度图上做 Gray8 DecodeMultiple（跳过 OpenCV 形态学和 GDI+ 转图开销）
+                AddDecodedResults(
+                    DecodeCode128Multi(grayBytes, rotGray.Width, rotGray.Height, fastReader),
+                    rotGray, cropOffsetX, rawImg.Width, rawImg.Height, seenTexts, hits);
+
+                if (HasSatisfiedBarcodes(hits, requireDollarPrefix, minExpectedCodes))
+                    return;
+
+                // Tier 2：开启 TryHarder 覆盖更密集扫描线（防条码较窄时 15 行步长漏扫）
+                var hardReader = CreateCode128Reader(tryHarder: true);
+                AddDecodedResults(
+                    DecodeCode128Multi(grayBytes, rotGray.Width, rotGray.Height, hardReader),
+                    rotGray, cropOffsetX, rawImg.Width, rawImg.Height, seenTexts, hits);
+
+                if (HasSatisfiedBarcodes(hits, requireDollarPrefix, minExpectedCodes))
+                    return;
+
+                // Tier 3：基于方向梯度定位条码候选带，做行投影降噪、2x 横向放大、二值化与微倾角重试
+                var bands = LocateBarcodeBands(rotGray, debug);
+                foreach (var band in bands)
+                {
+                    var text = DecodeBandWithEnhancements(rotGray, band, hardReader);
+                    if (!string.IsNullOrEmpty(text) && seenTexts.Add(text))
+                    {
+                        hits.Add(new BarcodeHit
+                        {
+                            Rect = MapRotatedRectToOriginal(band, cropOffsetX, rotGray.Height, rawImg.Width, rawImg.Height),
+                            Text = text
+                        });
+                        if (HasSatisfiedBarcodes(hits, requireDollarPrefix, minExpectedCodes))
+                            return;
+                    }
+                }
+
+                // Tier 4：整条边带横向 2x 放大或轻微倾斜矫正（兜底低分辨率/轻微歪斜截图）
+                foreach (double angle in new[] { 0.0, -2.0, 2.0, -4.0, 4.0 })
+                {
+                    using (Mat candidate = PrepareScaledOrRotatedStrip(rotGray, angle))
+                    {
+                        byte[] scaledBytes = MatToGrayBytes(candidate);
+                        var results = DecodeCode128Multi(scaledBytes, candidate.Width, candidate.Height, hardReader);
+                        if (results == null) continue;
+
+                        foreach (var r in results)
+                        {
+                            if (string.IsNullOrEmpty(r?.Text) || !seenTexts.Add(r.Text))
+                                continue;
+
+                            var approxRect = EstimateRotatedRectFromResult(r, candidate.Width, candidate.Height);
+                            var unscaledRect = new Rect(
+                                Math.Max(0, approxRect.X / 2),
+                                Math.Max(0, approxRect.Y),
+                                Math.Max(1, Math.Min(rotGray.Width - approxRect.X / 2, approxRect.Width / 2)),
+                                Math.Max(1, Math.Min(rotGray.Height - approxRect.Y, approxRect.Height)));
+
+                            hits.Add(new BarcodeHit
+                            {
+                                Rect = MapRotatedRectToOriginal(unscaledRect, cropOffsetX, rotGray.Height, rawImg.Width, rawImg.Height),
+                                Text = r.Text
+                            });
+                        }
+
+                        if (HasSatisfiedBarcodes(hits, requireDollarPrefix, minExpectedCodes))
+                            return;
+                    }
+                }
+            }
+        }
+
+        private static Mat ExtractSideGrayRotated(Mat rawImg, int cropOffsetX, int cropWidth)
+        {
+            var cropRect = new Rect(cropOffsetX, 0, cropWidth, rawImg.Height);
+            using (Mat cropped = new Mat(rawImg, cropRect))
+            using (Mat gray = new Mat())
+            {
+                if (cropped.Channels() == 1)
+                {
+                    Mat rot = new Mat();
+                    Cv2.Rotate(cropped, rot, RotateFlags.Rotate90Counterclockwise);
+                    return rot;
+                }
+
+                var code = cropped.Channels() == 4
+                    ? ColorConversionCodes.BGRA2GRAY
+                    : ColorConversionCodes.BGR2GRAY;
+                Cv2.CvtColor(cropped, gray, code);
+
+                Mat rotated = new Mat();
+                Cv2.Rotate(gray, rotated, RotateFlags.Rotate90Counterclockwise);
+                return rotated;
+            }
+        }
+
+        private static byte[] MatToGrayBytes(Mat gray)
+        {
+            int width = gray.Width;
+            int height = gray.Height;
+            byte[] buffer = new byte[width * height];
+
+            if (gray.IsContinuous())
+            {
+                System.Runtime.InteropServices.Marshal.Copy(gray.Data, buffer, 0, buffer.Length);
+                return buffer;
+            }
+
+            long step = gray.Step();
+            for (int y = 0; y < height; y++)
+            {
+                IntPtr rowPtr = IntPtr.Add(gray.Data, (int)(y * step));
+                System.Runtime.InteropServices.Marshal.Copy(rowPtr, buffer, y * width, width);
+            }
+            return buffer;
+        }
+
+        private static BarcodeReader CreateCode128Reader(bool tryHarder)
+        {
+            var reader = new BarcodeReader();
+            reader.Options.TryHarder = tryHarder;
+            reader.Options.PossibleFormats = new[] { BarcodeFormat.CODE_128 };
+            return reader;
+        }
+
+        private static Result[] DecodeCode128Multi(byte[] grayBytes, int width, int height, BarcodeReader reader)
+        {
+            if (grayBytes == null || width <= 0 || height <= 0)
+                return null;
+
+            var luminance = new RGBLuminanceSource(grayBytes, width, height, RGBLuminanceSource.BitmapFormat.Gray8);
+            return reader.DecodeMultiple(luminance);
+        }
+
+        private static void AddDecodedResults(
+            Result[] results,
+            Mat rotGray,
+            int cropOffsetX,
+            int origW,
+            int origH,
+            HashSet<string> seenTexts,
+            List<BarcodeHit> hits)
+        {
+            if (results == null || results.Length == 0)
+                return;
+
+            foreach (var r in results)
+            {
+                if (string.IsNullOrEmpty(r?.Text) || !seenTexts.Add(r.Text))
+                    continue;
+
+                Rect rotRect = EstimateRotatedRectFromResult(r, rotGray.Width, rotGray.Height, rotGray);
+                hits.Add(new BarcodeHit
+                {
+                    Rect = MapRotatedRectToOriginal(rotRect, cropOffsetX, rotGray.Height, origW, origH),
+                    Text = r.Text
+                });
+            }
+        }
+
+        private static Rect EstimateRotatedRectFromResult(Result result, int rotW, int rotH, Mat rotGray = null)
+        {
+            if (result.ResultPoints == null || result.ResultPoints.Length == 0)
+                return new Rect(0, 0, rotW, rotH);
+
+            float minX = float.MaxValue, maxX = float.MinValue;
+            float sumY = 0;
+            int count = 0;
+            foreach (var pt in result.ResultPoints)
+            {
+                if (pt == null) continue;
+                if (pt.X < minX) minX = pt.X;
+                if (pt.X > maxX) maxX = pt.X;
+                sumY += pt.Y;
+                count++;
+            }
+
+            if (count == 0)
+                return new Rect(0, 0, rotW, rotH);
+
+            int x1 = Math.Max(0, (int)Math.Floor(minX));
+            int x2 = Math.Min(rotW - 1, (int)Math.Ceiling(maxX));
+            int yCenter = Math.Max(0, Math.Min(rotH - 1, (int)Math.Round(sumY / count)));
+            int yTop = Math.Max(0, yCenter - 12);
+            int yBottom = Math.Min(rotH - 1, yCenter + 12);
+
+            if (rotGray != null && !rotGray.Empty() && x2 > x1)
+            {
+                // 沿 ResultPoints 扫到的基线上下探测黑条边界，精确定位条码宽度
+                int samples = 7;
+                int stepX = Math.Max(1, (x2 - x1) / (samples + 1));
+                yTop = FindBarEdgeY(rotGray, x1, x2, stepX, yCenter, -1);
+                yBottom = FindBarEdgeY(rotGray, x1, x2, stepX, yCenter, 1);
+            }
+
+            return new Rect(x1, yTop, Math.Max(1, x2 - x1 + 1), Math.Max(1, yBottom - yTop + 1));
+        }
+
+        private static int FindBarEdgeY(Mat rotGray, int x1, int x2, int stepX, int yStart, int dir)
+        {
+            int limit = dir < 0 ? 0 : rotGray.Height - 1;
+            int lastDarkY = yStart;
+            int whiteRun = 0;
+
+            for (int y = yStart; dir < 0 ? y >= limit : y <= limit; y += dir)
+            {
+                bool hasInk = false;
+                for (int x = x1 + stepX; x < x2; x += stepX)
+                {
+                    if (rotGray.At<byte>(y, x) < 180)
+                    {
+                        hasInk = true;
+                        break;
+                    }
+                }
+
+                if (hasInk)
+                {
+                    lastDarkY = y;
+                    whiteRun = 0;
+                }
+                else
+                {
+                    whiteRun++;
+                    if (whiteRun >= 3)
+                        break;
+                }
+            }
+
+            return lastDarkY;
+        }
+
+        private static string DecodeBandWithEnhancements(Mat rotGray, Rect band, BarcodeReader hardReader)
+        {
+            int padX = Math.Max(24, band.Width / 10);
+            int padY = 6;
+            int px = Math.Max(0, band.X - padX);
+            int py = Math.Max(0, band.Y - padY);
+            int pw = Math.Min(rotGray.Width - px, band.Width + 2 * padX);
+            int ph = Math.Min(rotGray.Height - py, band.Height + 2 * padY);
+            if (pw <= 10 || ph <= 3)
+                return null;
+
+            using (Mat roi = new Mat(rotGray, new Rect(px, py, pw, ph)))
+            {
+                // A: 裁剪后的紧致 ROI 直接 TryHarder（扫描线更密集）
+                var dr = DecodeSingle(roi, hardReader);
+                if (dr != null) return dr;
+
+                // B: 沿条码高度方向均值投影，消除水印刷痕与随机噪点
+                dr = DecodeByRowProjection(roi, band.Height, hardReader);
+                if (dr != null) return dr;
+
+                // C: 原 ROI 2x 横向放大 + Otsu 二值化
+                using (Mat upRoi = new Mat())
+                using (Mat binRoi = new Mat())
+                {
+                    Cv2.Resize(roi, upRoi, new Size(roi.Width * 2, Math.Max(roi.Height, 32)), 0, 0, InterpolationFlags.Cubic);
+                    dr = DecodeSingle(upRoi, hardReader);
+                    if (dr != null) return dr;
+
+                    Cv2.Threshold(upRoi, binRoi, 0, 255, ThresholdTypes.Binary | ThresholdTypes.Otsu);
+                    dr = DecodeSingle(binRoi, hardReader);
+                    if (dr != null) return dr;
+                }
+
+                // D: 对定位出的条码带做微倾角矫正 + 行投影（应对拍照/截图轻微歪斜）
+                foreach (double angle in new[] { -2.0, 2.0, -4.0, 4.0 })
+                {
+                    using (Mat deskewed = RotateMat(roi, angle))
+                    {
+                        dr = DecodeSingle(deskewed, hardReader);
+                        if (dr != null) return dr;
+
+                        dr = DecodeByRowProjection(deskewed, band.Height, hardReader);
+                        if (dr != null) return dr;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static string DecodeByRowProjection(Mat roi, int bandHeight, BarcodeReader hardReader)
+        {
+            using (Mat avgRow = new Mat())
+            using (Mat normRow = new Mat())
+            using (Mat tiled = new Mat())
+            {
+                int coreY = Math.Min(roi.Height - 1, Math.Max(0, (roi.Height - bandHeight) / 2 + 1));
+                int coreH = Math.Max(1, Math.Min(roi.Height - coreY, bandHeight - 2));
+                using (Mat core = new Mat(roi, new Rect(0, coreY, roi.Width, coreH)))
+                {
+                    Cv2.Reduce(core, avgRow, ReduceDimension.Row, ReduceTypes.Avg, (int)MatType.CV_32FC1);
+                }
+                Cv2.Normalize(avgRow, normRow, 0, 255, NormTypes.MinMax, (int)MatType.CV_8UC1);
+                Cv2.Repeat(normRow, 24, 1, tiled);
+
+                var dr = DecodeSingle(tiled, hardReader);
+                if (dr != null) return dr;
+
+                using (Mat up = new Mat())
+                using (Mat bin = new Mat())
+                {
+                    Cv2.Resize(tiled, up, new Size(tiled.Width * 2, tiled.Height), 0, 0, InterpolationFlags.Cubic);
+                    dr = DecodeSingle(up, hardReader);
+                    if (dr != null) return dr;
+
+                    Cv2.Threshold(up, bin, 0, 255, ThresholdTypes.Binary | ThresholdTypes.Otsu);
+                    dr = DecodeSingle(bin, hardReader);
+                    if (dr != null) return dr;
+                }
+            }
+
+            return null;
+        }
+
+        private static Mat RotateMat(Mat src, double angleDegrees)
+        {
+            Mat dst = new Mat();
+            var center = new Point2f(src.Width / 2f, src.Height / 2f);
+            using (Mat m = Cv2.GetRotationMatrix2D(center, angleDegrees, 1.0))
+            {
+                Cv2.WarpAffine(src, dst, m, src.Size(), InterpolationFlags.Linear, BorderTypes.Constant, Scalar.All(255));
+            }
+            return dst;
+        }
+
+        private static string DecodeSingle(Mat gray, BarcodeReader reader)
+        {
+            byte[] bytes = MatToGrayBytes(gray);
+            var luminance = new RGBLuminanceSource(bytes, gray.Width, gray.Height, RGBLuminanceSource.BitmapFormat.Gray8);
+            var result = reader.Decode(luminance);
+            return result?.Text;
+        }
+
+        private static Mat PrepareScaledOrRotatedStrip(Mat rotGray, double angleDegrees)
+        {
+            Mat working = new Mat();
+            if (Math.Abs(angleDegrees) > 0.01)
+            {
+                var center = new Point2f(rotGray.Width / 2f, rotGray.Height / 2f);
+                using (Mat m = Cv2.GetRotationMatrix2D(center, angleDegrees, 1.0))
+                {
+                    Cv2.WarpAffine(rotGray, working, m, rotGray.Size(), InterpolationFlags.Linear, BorderTypes.Constant, Scalar.All(255));
+                }
+            }
+            else
+            {
+                rotGray.CopyTo(working);
+            }
+
+            Mat scaled = new Mat();
+            Cv2.Resize(working, scaled, new Size(working.Width * 2, working.Height), 0, 0, InterpolationFlags.Cubic);
+            working.Dispose();
+            return scaled;
+        }
+
+        /// <summary>
+        /// 把旋转后的边带坐标矩形映射回原图坐标系。
+        /// Rotate90Counterclockwise 逆映射：origX = cropOffsetX + (rotH - 1 - y2..y1), origY = x1..x2。
+        /// </summary>
+        private static Rect MapRotatedRectToOriginal(Rect r, int cropOffsetX, int rotH, int origW, int origH)
+        {
+            int x1 = r.X;
+            int y1 = r.Y;
+            int x2 = r.Right - 1;
+            int y2 = r.Bottom - 1;
+
+            int ix = cropOffsetX + (rotH - 1 - y2);
+            int iy = x1;
+            int iw = y2 - y1 + 1;
+            int ih = x2 - x1 + 1;
 
             ix = Math.Max(0, Math.Min(origW - 1, ix));
             iy = Math.Max(0, Math.Min(origH - 1, iy));
@@ -2000,41 +2356,53 @@ namespace screen_file_transmit
         public static MetadataResult ReadMetadata(Mat image, bool debug = false)
         {
             var result = new MetadataResult();
+            if (image == null || image.Empty())
+                throw new Exception("Cannot find page meta data");
+
+            // 左右两侧条码彼此独立，并行识别降低等待耗时
+            List<string> leftCodes = null;
+            List<string> rightCodes = null;
+            System.Threading.Tasks.Parallel.Invoke(
+                () => leftCodes = DetectBarcodes(image, isLeft: true, debug),
+                () => rightCodes = DetectBarcodes(image, isLeft: false, debug));
 
             // 左侧：元数据条码（$ 开头，Base64 编码）
-            var leftCodes = DetectBarcodes(image, isLeft: true, debug);
-            foreach (var code in leftCodes)
+            if (leftCodes != null)
             {
-                if (code.StartsWith("$"))
+                foreach (var code in leftCodes)
                 {
-                    try
+                    if (code.StartsWith("$"))
                     {
-                        var base64Part = code.TrimStart('$').TrimStart('-');
-                        result.Metadata = Convert.FromBase64String(base64Part);
-
-                        if (result.Metadata != null && result.Metadata.Length >= 6)
+                        try
                         {
-                            result.MaxRows = (result.Metadata[0] >> 4) & 0x0F;
-                            result.MaxCols = result.Metadata[0] & 0x0F;
-                            result.Colorful = (result.Metadata[1] & 0x80) != 0;
-                            result.HasPassword = (result.Metadata[1] & 0x40) != 0;
-                            result.HasErrorCorrection = (result.Metadata[1] & 0x20) != 0;
-                            result.ColorDepth = result.Metadata[1] & 0x1F;
-                            result.CurrentPage = (result.Metadata[2] << 8) | result.Metadata[3];
-                            result.TotalPages = (result.Metadata[4] << 8) | result.Metadata[5];
-                            if (result.Metadata.Length >= 7)
-                            {
-                                result.ErrorCorrectionPercent = result.Metadata[6];
-                            }
+                            var base64Part = code.TrimStart('$').TrimStart('-');
+                            result.Metadata = Convert.FromBase64String(base64Part);
 
-                            if (result.Metadata.Length >= 9)
+                            if (result.Metadata != null && result.Metadata.Length >= 6)
                             {
-                                result.TotalQrCodeCount = (result.Metadata[7] << 8) | result.Metadata[8];
+                                result.MaxRows = (result.Metadata[0] >> 4) & 0x0F;
+                                result.MaxCols = result.Metadata[0] & 0x0F;
+                                result.Colorful = (result.Metadata[1] & 0x80) != 0;
+                                result.HasPassword = (result.Metadata[1] & 0x40) != 0;
+                                result.HasErrorCorrection = (result.Metadata[1] & 0x20) != 0;
+                                result.ColorDepth = result.Metadata[1] & 0x1F;
+                                result.CurrentPage = (result.Metadata[2] << 8) | result.Metadata[3];
+                                result.TotalPages = (result.Metadata[4] << 8) | result.Metadata[5];
+                                if (result.Metadata.Length >= 7)
+                                {
+                                    result.ErrorCorrectionPercent = result.Metadata[6];
+                                }
+
+                                if (result.Metadata.Length >= 9)
+                                {
+                                    result.TotalQrCodeCount = (result.Metadata[7] << 8) | result.Metadata[8];
+                                }
+                                break;
                             }
                         }
-                    }
-                    catch
-                    {
+                        catch
+                        {
+                        }
                     }
                 }
             }
@@ -2045,10 +2413,14 @@ namespace screen_file_transmit
             }
 
             // 右侧：文件名条码、文件ID条码（#fileId#page 格式）
-            var rightCodes = DetectBarcodes(image, isLeft: false, debug);
-            if (rightCodes.Count >= 2)
+            var distinctRight = rightCodes?
+                .Where(c => !string.IsNullOrEmpty(c))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            if (distinctRight != null && distinctRight.Count >= 2)
             {
-                var ordered = rightCodes.OrderByDescending(c => c.Length).ToList();
+                var ordered = distinctRight.OrderByDescending(c => c.Length).ToList();
                 var candidateFileId = ordered.FirstOrDefault(c => c.StartsWith("#"));
                 if (candidateFileId != null)
                 {
@@ -2072,7 +2444,7 @@ namespace screen_file_transmit
                         result.FileId = candidateFileId.TrimStart('#');
                     }
 
-                    result.FileName = ordered.First(c => c != candidateFileId);
+                    result.FileName = ordered.FirstOrDefault(c => !string.Equals(c, candidateFileId, StringComparison.Ordinal));
                 }
                 else
                 {
@@ -2088,38 +2460,115 @@ namespace screen_file_transmit
             return result;
         }
 
-        private static List<Rect> MergeVerticallyAlignedRects(List<Rect> rects, int yGapThreshold)
+        private static List<Rect> MergeHorizontallyAlignedRects(List<Rect> rects, int xGapThreshold)
         {
             if (rects.Count == 0) return rects;
 
-            var sorted = rects.OrderBy(r => r.Y).ToList();
+            var sorted = rects.OrderBy(r => r.Y).ThenBy(r => r.X).ToList();
             var merged = new List<Rect>();
-            var current = sorted[0];
+            var used = new bool[sorted.Count];
 
-            for (int i = 1; i < sorted.Count; i++)
+            for (int i = 0; i < sorted.Count; i++)
             {
-                var next = sorted[i];
-                int xOverlap = Math.Min(current.X + current.Width, next.X + next.Width) - Math.Max(current.X, next.X);
-                int minWidth = Math.Min(current.Width, next.Width);
-                int yGap = next.Y - (current.Y + current.Height);
+                if (used[i]) continue;
+                var current = sorted[i];
+                used[i] = true;
 
-                if (xOverlap > minWidth * 0.4 && yGap <= yGapThreshold)
+                bool changed = true;
+                while (changed)
                 {
-                    int newX = Math.Min(current.X, next.X);
-                    int newY = Math.Min(current.Y, next.Y);
-                    int newRight = Math.Max(current.X + current.Width, next.X + next.Width);
-                    int newBottom = Math.Max(current.Y + current.Height, next.Y + next.Height);
-                    current = new Rect(newX, newY, newRight - newX, newBottom - newY);
+                    changed = false;
+                    for (int j = 0; j < sorted.Count; j++)
+                    {
+                        if (used[j]) continue;
+                        var next = sorted[j];
+
+                        int yOverlap = Math.Min(current.Bottom, next.Bottom) - Math.Max(current.Y, next.Y);
+                        int minHeight = Math.Min(current.Height, next.Height);
+                        int xGap = Math.Max(next.X - current.Right, current.X - next.Right);
+
+                        if (yOverlap >= minHeight * 0.4 && xGap <= xGapThreshold)
+                        {
+                            int newX = Math.Min(current.X, next.X);
+                            int newY = Math.Min(current.Y, next.Y);
+                            int newRight = Math.Max(current.Right, next.Right);
+                            int newBottom = Math.Max(current.Bottom, next.Bottom);
+                            current = new Rect(newX, newY, newRight - newX, newBottom - newY);
+                            used[j] = true;
+                            changed = true;
+                        }
+                    }
                 }
-                else
-                {
-                    merged.Add(current);
-                    current = next;
-                }
+
+                merged.Add(current);
             }
 
-            merged.Add(current);
             return merged;
+        }
+
+        private static List<Rect> LocateBarcodeBands(Mat rotGray, bool debug)
+        {
+            var result = new List<Rect>();
+            if (rotGray == null || rotGray.Empty())
+                return result;
+
+            using (Mat gradX = new Mat())
+            using (Mat gradY = new Mat())
+            using (Mat energy = new Mat())
+            using (Mat binary = new Mat())
+            using (Mat closed = new Mat())
+            using (Mat cleaned = new Mat())
+            {
+                // 使用 ksize=1 保住 1px 窄条码竖线，并用 |dI/dx| - |dI/dy| 抑制横边框与二维网格干扰
+                Cv2.Sobel(rotGray, gradX, MatType.CV_16S, 1, 0, ksize: 1);
+                Cv2.ConvertScaleAbs(gradX, gradX);
+
+                Cv2.Sobel(rotGray, gradY, MatType.CV_16S, 0, 1, ksize: 1);
+                Cv2.ConvertScaleAbs(gradY, gradY);
+
+                Cv2.Subtract(gradX, gradY, energy);
+                Cv2.Threshold(energy, binary, 35, 255, ThresholdTypes.Binary);
+
+                int closeW = Math.Max(21, Math.Min(45, rotGray.Width / 35));
+                using (Mat kernelClose = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(closeW, 1)))
+                using (Mat kernelOpen = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(5, 3)))
+                {
+                    Cv2.MorphologyEx(binary, closed, MorphTypes.Close, kernelClose);
+                    Cv2.MorphologyEx(closed, cleaned, MorphTypes.Open, kernelOpen);
+                }
+
+                Cv2.FindContours(cleaned, out Point[][] contours, out _,
+                    RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+
+                var rawRects = new List<Rect>();
+                foreach (var c in contours)
+                {
+                    Rect r = Cv2.BoundingRect(c);
+                    double ratio = r.Height / (double)Math.Max(1, r.Width);
+                    double area = r.Width * r.Height;
+
+                    if (debug && area > 100)
+                    {
+                        Console.WriteLine($"      rect [{r.X},{r.Y}] {r.Width}x{r.Height} ratio={ratio:F2} area={area}");
+                    }
+
+                    // 过滤贯穿整条边带的细横线（如水印/表格线），避免与条码带错误合并
+                    if (r.Width >= rotGray.Width * 0.92 && r.Height <= 12)
+                        continue;
+
+                    if (ratio < 0.6 && r.Width >= 40 && r.Height >= 6 && area > 300)
+                    {
+                        rawRects.Add(r);
+                    }
+                }
+
+                int xGap = Math.Max(20, rotGray.Width / 25);
+                var merged = MergeHorizontallyAlignedRects(rawRects, xGapThreshold: xGap);
+                // 优先按面积降序，确保真实条码带先被尝试
+                result.AddRange(merged.OrderByDescending(r => r.Width * r.Height));
+            }
+
+            return result;
         }
 
         /// <summary>
@@ -2204,106 +2653,23 @@ namespace screen_file_transmit
 
         public static List<Rect> DetectBarcodesInRoi(Mat roi, string label, Rect roiOffset, bool debug)
         {
-            var result = new List<Rect>();
+            if (roi == null || roi.Empty())
+                return new List<Rect>();
+
+            if (roi.Channels() == 1)
+                return LocateBarcodeBands(roi, debug);
 
             using (Mat gray = new Mat())
             {
-                Cv2.CvtColor(roi, gray, ColorConversionCodes.BGR2GRAY);
-                Cv2.Threshold(gray, gray, 128, 255, ThresholdTypes.Binary); // 新增：过滤浅灰/白
-                Cv2.MedianBlur(gray, gray, 5);
-                Cv2.GaussianBlur(gray, gray, new Size(7, 7), 0);
-
-#if DEBUG
-                if (debug) Cv2.ImShow($"{label} - 1 Gray", gray);
-#endif
-                var noBorder = RemoveBlackBorderFast(gray, 224);
-
-#if DEBUG
+                var code = roi.Channels() == 4
+                    ? ColorConversionCodes.BGRA2GRAY
+                    : ColorConversionCodes.BGR2GRAY;
+                Cv2.CvtColor(roi, gray, code);
+                var found = LocateBarcodeBands(gray, debug);
                 if (debug)
-                    Cv2.ImShow($"{label} - 3.1 RmBorder", noBorder);
-#endif
-
-                using (Mat gradX = new Mat())
-                {
-                    Cv2.Sobel(noBorder, gradX, MatType.CV_32F, 1, 0, ksize: 3);
-                    Cv2.ConvertScaleAbs(gradX, gradX);
-
-#if DEBUG
-                    if (debug) Cv2.ImShow($"{label} - 2 Sobel X", gradX);
-
-#endif
-                    using (Mat binary = new Mat())
-                    {
-                        Cv2.Threshold(gradX, binary, 64, 255, ThresholdTypes.Binary);
-
-#if DEBUG
-                        if (debug)
-                            Cv2.ImShow($"{label} - 3 Binary", binary);
-#endif
-
-
-                        using (Mat closed = new Mat())
-                        using (Mat kernelClose = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(35, 1)))
-                        {
-                            Cv2.MorphologyEx(binary, closed, MorphTypes.Close, kernelClose);
-
-#if DEBUG
-                            if (debug) Cv2.ImShow($"{label} - 4 Close", closed);
-#endif
-                            using (Mat dilated = new Mat())
-                            using (Mat eroded = new Mat())
-                            using (Mat kernelSmall = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(3, 3)))
-                            {
-                                Cv2.Dilate(closed, dilated, kernelSmall, null, 1);
-                                Cv2.Erode(dilated, eroded, kernelSmall, null, 1);
-
-#if DEBUG
-                                if (debug)
-                                    Cv2.ImShow($"{label} - 5 OpenClose", eroded);
-#endif
-
-                                Cv2.FindContours(eroded, out Point[][] contours, out HierarchyIndex[] hierarchy,
-                                    RetrievalModes.External, ContourApproximationModes.ApproxSimple);
-
-                                Console.WriteLine($"    {label} contours: {contours.Length}");
-
-                                using (Mat debugRoi = roi.Clone())
-                                {
-                                    var rawRects = new List<Rect>();
-                                    foreach (var c in contours)
-                                    {
-                                        Rect r = Cv2.BoundingRect(c);
-                                        double ratio = r.Height / (double)r.Width;
-                                        double area = r.Width * r.Height;
-
-                                        Cv2.Rectangle(debugRoi, r, new Scalar(0, 255, 0), 1);
-
-                                        if (area > 100)
-                                        {
-                                            Console.WriteLine(
-                                                $"      rect [{r.X},{r.Y}] {r.Width}x{r.Height} ratio={ratio:F2} area={area}");
-                                        }
-
-                                        if (ratio < 0.5 && r.Height > 25 && area > 300)
-                                        {
-                                            rawRects.Add(r);
-                                        }
-                                    }
-
-                                    //if (debug)
-                                    //    Cv2.ImShow($"{label} - 6 All Rects", debugRoi);
-                                    Console.WriteLine($"    {label} rawRects after filter: {rawRects.Count}");
-                                    var merged = MergeVerticallyAlignedRects(rawRects, yGapThreshold: 5);
-                                    Console.WriteLine($"    {label} merged count: {merged.Count}");
-                                    result.AddRange(merged);
-                                }
-                            }
-                        }
-                    }
-                }
+                    Console.WriteLine($"    {label} located bands: {found.Count}");
+                return found;
             }
-
-            return result;
         }
     }
 }
