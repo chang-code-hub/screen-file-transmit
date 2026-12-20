@@ -21,7 +21,6 @@ namespace screen_file_transmit
             InitializeComponent();
             this.DataContext = viewModel;
             this.Loaded += MainWindow_Loaded;
-            this.LocationChanged += MainWindow_LocationChanged;
             this.StateChanged += MainWindow_StateChanged;
             viewModel.PropertyChanged += ViewModel_PropertyChanged;
         }
@@ -61,11 +60,11 @@ namespace screen_file_transmit
             {
                 if (viewModel.IsPreviewMode && viewModel.PreviewImageSource != null)
                 {
+                    // 翻页时只改变窗口尺寸，保留当前窗口位置，避免每次翻页都被重新居中
                     this.Width = viewModel.PreviewImageSource.PixelWidth;
                     this.Height = viewModel.PreviewImageSource.PixelHeight;
-                    SetWindowPosition();
                 }
-                else
+                else if (viewModel.IsPreviewMode)
                 {
                     this.ResizeMode = ResizeMode.NoResize;
                     this.SizeToContent = SizeToContent.Height;
@@ -98,11 +97,6 @@ namespace screen_file_transmit
                 }
             });
         }
-        private void MainWindow_LocationChanged(object sender, EventArgs e)
-        {
-            GetScreenResolution();
-        }
-
         private void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
             GetScreenResolution();

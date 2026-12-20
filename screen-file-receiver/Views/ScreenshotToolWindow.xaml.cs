@@ -416,7 +416,9 @@ namespace screen_file_transmit
         {
             if (_selectionBorderWindow == null) return;
 
-            bool show = _useClick && _flipMethod == FlipMethod.MouseClick;
+            // 点击标记只在自动翻页进行中展示：停止后（含 ESC、完成、超时）立即收掉，
+            // 重新选区时也保持隐藏，等下一次自动翻页真正开始再显示
+            bool show = _isAutoFlipping && _useClick && _flipMethod == FlipMethod.MouseClick;
             _selectionBorderWindow.SetClickMarker(show, _clickOffsetPercentX, _clickOffsetPercentY);
         }
 
@@ -1577,8 +1579,8 @@ namespace screen_file_transmit
 
             try
             {
-                var v = PhysicalToVirtualPoint(_savedCursorPos);
-                NativeMethods.SetCursorPos(v.X, v.Y);
+                // 与 SimulateClick 同一坐标系：直接还原物理坐标
+                NativeMethods.SetCursorPos(_savedCursorPos.X, _savedCursorPos.Y);
             }
             catch
             {
@@ -1649,13 +1651,11 @@ namespace screen_file_transmit
                     _cursorMoved = true;
             }
 
-            // pt 是物理像素，但 SetCursorPos 接收的是 DPI 虚拟化坐标，必须先转换。
-            // 与 RestoreCursor 里的 PhysicalToVirtualPoint 保持一致，否则缩放 >100% 时
-            // 落点会被放大到错误位置，第一次可能碰巧命中、后续全部点空。
-            var vp = PhysicalToVirtualPoint(pt.Value);
-
-            // 点击前隐藏选框上的十字准星标记，避免标记遮挡点击位置影响识别；
-            // 点击后恢复显示。
+            // SetCursorPos 接收的就是「屏幕坐标」，与 GetPhysicalCursorPos 同一坐标系：
+            // 拾取落点、蒙版定位、区域选区都用物理像素，这里必须直接喂物理坐标。
+            // 此前多做了一次 PhysicalToVirtualPoint 除以缩放比，150% 下落点会被缩到
+            // 左上角附近（如 99%/10% 落到蓝框位置）；本进程是 PerMonitorV2 感知，
+            // 不存在需要反向虚拟化的情况。
             _selectionBorderWindow?.HideClickMarker();
 
             // WPF 渲染是异步的：改 Visibility 只更新视觉树状态，
@@ -1663,7 +1663,7 @@ namespace screen_file_transmit
             // 这里同步 Invoke 一次，强制处理挂起的 UI 消息，确保隐藏真正生效后再点击。
             Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Render, new Action(() => { }));
 
-            NativeMethods.SetCursorPos(vp.X, vp.Y);
+            NativeMethods.SetCursorPos(pt.Value.X, pt.Value.Y);
             System.Threading.Thread.Sleep(50);
 
             // 真实点击
